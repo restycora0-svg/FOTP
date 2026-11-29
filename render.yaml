@@ -1,0 +1,15 @@
+
+services:
+  - type: web
+    name: fotp
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/status
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: API_FOOTBALL_KEY
+        sync: false
