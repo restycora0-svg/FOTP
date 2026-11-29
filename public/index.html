@@ -1,0 +1,185 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090d18">
+  <meta name="description" content="FOTP independent football prediction platform">
+  <title>FOTP | Football Predictions</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-icon">F</span>
+      <span>FOTP</span>
+    </a>
+    <span class="status"><span class="dot"></span> Prediction Lab</span>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <p class="eyebrow">FOOTBALL INTELLIGENCE</p>
+      <h1>Predict with <span>evidence.</span></h1>
+      <p>Independent match analysis powered by football statistics and mathematical models.</p>
+    </section>
+
+    <section class="stats-grid">
+      <article class="stat-card">
+        <span>Fixtures loaded</span>
+        <strong id="fixtureCount">0</strong>
+      </article>
+      <article class="stat-card">
+        <span>Predictions tracked</span>
+        <strong id="trackedCount">0</strong>
+      </article>
+      <article class="stat-card">
+        <span>Prediction accuracy</span>
+        <strong id="accuracy">—</strong>
+      </article>
+    </section>
+
+    <nav class="tabs" aria-label="Main navigation">
+      <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="fixtures">Fixtures</button>
+      <button class="tab" data-tab="analysis">Analysis</button>
+      <button class="tab" data-tab="tracker">Tracker</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </nav>
+
+    <section class="panel active" id="overview">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">YOUR WORKSPACE</p>
+          <h2>Overview</h2>
+        </div>
+        <button class="primary-button" id="todayButton">Today's fixtures</button>
+      </div>
+
+      <div class="notice">
+        <strong>Independent predictions</strong>
+        <p>Bookmaker odds are not used to calculate, train or influence predictions.</p>
+      </div>
+
+      <h3>Quick access</h3>
+      <div class="quick-grid">
+        <button class="quick-card" data-go="fixtures">
+          <span>⚽</span>
+          <strong>Explore fixtures</strong>
+          <small>Find matches to analyse</small>
+        </button>
+        <button class="quick-card" data-go="analysis">
+          <span>📊</span>
+          <strong>Match analysis</strong>
+          <small>Calculate independent predictions</small>
+        </button>
+        <button class="quick-card" data-go="tracker">
+          <span>📈</span>
+          <strong>Track performance</strong>
+          <small>Review prediction accuracy</small>
+        </button>
+      </div>
+
+      <h3>System status</h3>
+      <p id="systemStatus" class="muted">Checking connection...</p>
+    </section>
+
+    <section class="panel" id="fixtures">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">MATCH CENTRE</p>
+          <h2>Fixtures</h2>
+        </div>
+      </div>
+
+      <label for="fixtureDate">Choose match date</label>
+      <div class="inline-controls">
+        <input type="date" id="fixtureDate">
+        <button class="primary-button" id="loadFixtures">Load fixtures</button>
+      </div>
+
+      <p id="fixtureMessage" class="muted">Select a date to retrieve fixtures.</p>
+      <div id="fixtureList" class="fixture-list"></div>
+    </section>
+
+    <section class="panel" id="analysis">
+      <p class="eyebrow">PREDICTION ENGINE</p>
+      <h2>Match analysis</h2>
+      <p class="muted">Enter independent team performance statistics to calculate a prediction.</p>
+
+      <div class="form-grid">
+        <div class="field full">
+          <label for="homeTeam">Home team</label>
+          <input id="homeTeam" placeholder="e.g. Arsenal">
+        </div>
+
+        <div class="field full">
+          <label for="awayTeam">Away team</label>
+          <input id="awayTeam" placeholder="e.g. Chelsea">
+        </div>
+
+        <div class="field">
+          <label for="homeScored">Home goals scored per match</label>
+          <input id="homeScored" type="number" min="0" max="10" step="0.01" value="1.8">
+        </div>
+
+        <div class="field">
+          <label for="homeConceded">Home goals conceded per match</label>
+          <input id="homeConceded" type="number" min="0" max="10" step="0.01" value="0.9">
+        </div>
+
+        <div class="field">
+          <label for="awayScored">Away goals scored per match</label>
+          <input id="awayScored" type="number" min="0" max="10" step="0.01" value="1.2">
+        </div>
+
+        <div class="field">
+          <label for="awayConceded">Away goals conceded per match</label>
+          <input id="awayConceded" type="number" min="0" max="10" step="0.01" value="1.4">
+        </div>
+      </div>
+
+      <button class="primary-button wide-button" id="calculate">Calculate prediction</button>
+      <div id="predictionResult" class="result-area"></div>
+    </section>
+
+    <section class="panel" id="tracker">
+      <p class="eyebrow">PERFORMANCE MONITOR</p>
+      <h2>Prediction tracker</h2>
+      <p class="muted">Save predictions and enter final scores to measure actual performance.</p>
+      <div id="trackerList"></div>
+      <button class="secondary-button" id="exportData">Export prediction history</button>
+    </section>
+
+    <section class="panel" id="settings">
+      <p class="eyebrow">CONFIGURATION</p>
+      <h2>Data and settings</h2>
+
+      <div class="notice">
+        <strong>Football data connection</strong>
+        <p id="providerStatus">Checking provider configuration...</p>
+      </div>
+
+      <h3>Prediction policy</h3>
+      <ul class="policy-list">
+        <li>Bookmaker odds are excluded from prediction calculations.</li>
+        <li>Predictions use football performance data and mathematical models.</li>
+        <li>Missing information must never be treated as confirmed evidence.</li>
+        <li>BTTS predictions should be treated cautiously.</li>
+      </ul>
+
+      <h3>Models planned</h3>
+      <p class="muted">Poisson, Dixon–Coles and Elo. Model calibration and historical performance tracking will be developed in subsequent stages.</p>
+    </section>
+  </main>
+
+  <footer>
+    <strong>FOTP</strong>
+    <p>Football analysis. Independent predictions. Measured performance.</p>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>
