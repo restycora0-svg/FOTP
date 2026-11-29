@@ -1,41 +1,112 @@
 
 "use strict";
 
+/* =========================================================
+   FOTP — FOOTBALL PREDICTION APPLICATION
+   Research: API-Football
+   Prediction: Poisson + Dixon-Coles low-score adjustment
+   Bookmaker odds are never used by this application.
+========================================================= */
+
 const $ = id => document.getElementById(id);
 
-let latestPrediction = null;
+const STORAGE_KEY = "fotp_predictions_v2";
+const DIXON_COLES_RHO = -0.06;
 
-const STORAGE_KEY = "fotp_predictions_v1";
+let latestPrediction = null;
+let activeResearch = null;
+let loadedFixtures = [];
+
+const number = value =>
+  Number.isFinite(Number(value)) ? Number(value) : null;
+
+const escapeHTML = value =>
+  String(value ?? "").replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[char]);
+
+function localDate() {
+  const date = new Date();
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+
+  return `${year}-${month}-${day}`;
+}
+
+function percentage(value) {
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function average(values) {
+  const valid = values.filter(value =>
+    Number.isFinite(value)
+  );
+
+  if (!valid.length) return null;
+
+  return valid.reduce((sum, value) => sum + value, 0) /
+    valid.length;
+}
 
 function getHistory() {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    const data = JSON.parse(
+      localStorage.getItem(STORAGE_KEY) || "[]"
+    );
+
+    return Array.isArray(data) ? data : [];
   } catch {
     return [];
   }
 }
 
 function saveHistory(history) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+  localStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify(history)
+  );
 }
+
+/* =========================================================
+   NAVIGATION
+========================================================= */
 
 function switchTab(tabName) {
   document.querySelectorAll(".panel").forEach(panel => {
-    panel.classList.toggle("active", panel.id === tabName);
+    panel.classList.toggle(
+      "active",
+      panel.id === tabName
+    );
   });
 
   document.querySelectorAll(".tab").forEach(tab => {
-    tab.classList.toggle("active", tab.dataset.tab === tabName);
+    tab.classList.toggle(
+      "active",
+      tab.dataset.tab === tabName
+    );
   });
 }
 
 document.querySelectorAll(".tab").forEach(button => {
-  button.addEventListener("click", () => switchTab(button.dataset.tab));
+  button.addEventListener("click", () => {
+    switchTab(button.dataset.tab);
+  });
 });
 
 document.querySelectorAll("[data-go]").forEach(button => {
-  button.addEventListener("click", () => switchTab(button.dataset.go));
+  button.addEventListener("click", () => {
+    switchTab(button.dataset.go);
+  });
 });
+
+/* =========================================================
+   DIXON-COLES + POISSON MODEL
+========================================================= */
 
 function poisson(lambda, goals) {
   let result = Math.exp(-lambda);
@@ -47,88 +118,602 @@ function poisson(lambda, goals) {
   return result;
 }
 
-function calculateProbabilities(homeLambda, awayLambda) {
+function calculateModel(homeLambda, awayLambda) {
   const maxGoals = 10;
-  let homeWin = 0;
-  let draw = 0;
-  let awayWin = 0;
-  let over25 = 0;
-  let btts = 0;
+  const rho = DIXON_COLES_RHO;
+
+  let grid = [];
   let total = 0;
-  const scores = [];
 
-  for (let h = 0; h <= maxGoals; h++) {
-    for (let a = 0; a <= maxGoals; a++) {
-      const probability =
-        poisson(homeLambda, h) *
-        poisson(awayLambda, a);
+  for (let homeGoals = 0; homeGoals <= maxGoals; homeGoals++) {
+    for (let awayGoals = 0; awayGoals <= maxGoals; awayGoals++) {
+      let probability =
+        poisson(homeLambda, homeGoals) *
+        poisson(awayLambda, awayGoals);
 
-      total += probability;
+      // Dixon-Coles correction for low-scoring outcomes.
+      let correction = 1;
 
-      if (h > a) homeWin += probability;
-      else if (h === a) draw += probability;
-      else awayWin += probability;
+      if (homeGoals === 0 && awayGoals === 0) {
+        correction =
+          1 - homeLambda * awayLambda * rho;
+      } else if (homeGoals === 0 && awayGoals === 1) {
+        correction = 1 + homeLambda * rho;
+      } else if (homeGoals === 1 && awayGoals === 0) {
+        correction = 1 + awayLambda * rho;
+      } else if (homeGoals === 1 && awayGoals === 1) {
+        correction = 1 - rho;
+      }
 
-      if (h + a >= 3) over25 += probability;
-      if (h > 0 && a > 0) btts += probability;
+      probability *= Math.max(0, correction);
 
-      scores.push({
-        score: `${h}-${a}`,
+      grid.push({
+        homeGoals,
+        awayGoals,
+        score: `${homeGoals}-${awayGoals}`,
         probability
       });
+
+      total += probability;
     }
   }
 
-  scores.sort((a, b) => b.probability - a.probability);
+  if (total <= 0) {
+    throw new Error("The prediction model could not calculate probabilities.");
+  }
+
+  // Normalize probabilities after the low-score correction.
+  grid = grid.map(item => ({
+    ...item,
+    probability: item.probability / total
+  }));
+
+  const homeWin = grid
+    .filter(item => item.homeGoals > item.awayGoals)
+    .reduce((sum, item) => sum + item.probability, 0);
+
+  const draw = grid
+    .filter(item => item.homeGoals === item.awayGoals)
+    .reduce((sum, item) => sum + item.probability, 0);
+
+  const awayWin = grid
+    .filter(item => item.homeGoals < item.awayGoals)
+    .reduce((sum, item) => sum + item.probability, 0);
+
+  function overGoals(line) {
+    return grid
+      .filter(item =>
+        item.homeGoals + item.awayGoals > line
+      )
+      .reduce((sum, item) => sum + item.probability, 0);
+  }
+
+  const bttsYes = grid
+    .filter(item =>
+      item.homeGoals > 0 && item.awayGoals > 0
+    )
+    .reduce((sum, item) => sum + item.probability, 0);
+
+  const scores = [...grid]
+    .sort((a, b) => b.probability - a.probability)
+    .slice(0, 5);
 
   return {
-    homeWin: homeWin / total,
-    draw: draw / total,
-    awayWin: awayWin / total,
-    over25: over25 / total,
-    under25: 1 - over25 / total,
-    btts: btts / total,
-    scores: scores.slice(0, 5)
+    homeWin,
+    draw,
+    awayWin,
+
+    doubleChance1X: homeWin + draw,
+    doubleChanceX2: draw + awayWin,
+    doubleChance12: homeWin + awayWin,
+
+    over15: overGoals(1),
+    under15: 1 - overGoals(1),
+
+    over25: overGoals(2),
+    under25: 1 - overGoals(2),
+
+    over35: overGoals(3),
+    under35: 1 - overGoals(3),
+
+    bttsYes,
+    bttsNo: 1 - bttsYes,
+
+    scores,
+    grid
   };
 }
 
-function percentage(value) {
-  return (value * 100).toFixed(1) + "%";
+/* =========================================================
+   FIXTURES
+========================================================= */
+
+async function loadFixtures() {
+  const date = $("fixtureDate").value;
+
+  if (!date) {
+    $("fixtureMessage").textContent =
+      "Choose a date first.";
+    return;
+  }
+
+  $("fixtureMessage").textContent =
+    "Retrieving fixtures...";
+
+  $("fixtureList").innerHTML = "";
+
+  try {
+    const response = await fetch(
+      `/api/fixtures?date=${encodeURIComponent(date)}`
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        data.error || "Unable to retrieve fixtures."
+      );
+    }
+
+    loadedFixtures = data.fixtures || [];
+
+    $("fixtureCount").textContent =
+      loadedFixtures.length;
+
+    if (!loadedFixtures.length) {
+      $("fixtureMessage").textContent =
+        "No fixtures were returned for this date.";
+      return;
+    }
+
+    $("fixtureMessage").textContent =
+      `${loadedFixtures.length} fixtures found.`;
+
+    $("fixtureList").innerHTML =
+      loadedFixtures.map((match, index) => `
+        <article class="fixture-card">
+          <p>
+            ${escapeHTML(match.league)}
+            · ${escapeHTML(match.country)}
+          </p>
+
+          <strong>
+            ${escapeHTML(match.home)}
+            vs
+            ${escapeHTML(match.away)}
+          </strong>
+
+          <p>
+            ${escapeHTML(
+              new Date(match.date).toLocaleString()
+            )}
+          </p>
+
+          <p>Status: ${escapeHTML(match.status)}</p>
+
+          <button
+            class="primary-button"
+            data-research-index="${index}">
+            Research and analyse
+          </button>
+        </article>
+      `).join("");
+
+  } catch (error) {
+    $("fixtureMessage").textContent = error.message;
+  }
 }
 
-function calculatePrediction() {
+$("fixtureList").addEventListener("click", event => {
+  const button = event.target.closest(
+    "[data-research-index]"
+  );
+
+  if (!button) return;
+
+  const index = Number(button.dataset.researchIndex);
+  const fixture = loadedFixtures[index];
+
+  if (fixture) researchFixture(fixture);
+});
+
+$("loadFixtures").addEventListener(
+  "click",
+  loadFixtures
+);
+
+$("todayButton").addEventListener("click", () => {
+  $("fixtureDate").value = localDate();
+  switchTab("fixtures");
+  loadFixtures();
+});
+
+/* =========================================================
+   RESEARCH DISPLAY
+========================================================= */
+
+function ensureResearchPanel() {
+  let panel = $("researchResult");
+
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "researchResult";
+    panel.className = "result-area";
+
+    const predictionArea = $("predictionResult");
+
+    predictionArea.parentNode.insertBefore(
+      panel,
+      predictionArea
+    );
+  }
+
+  return panel;
+}
+
+function renderRecentMatches(matches) {
+  if (!matches || !matches.length) {
+    return `<p class="muted">No recent match records returned.</p>`;
+  }
+
+  return matches.map(match => `
+    <div class="result-line">
+      <span>
+        ${escapeHTML(
+          new Date(match.date).toLocaleDateString()
+        )}
+        · ${escapeHTML(match.opponent)}
+        · ${escapeHTML(match.venue)}
+      </span>
+
+      <strong>
+        ${match.scored}-${match.conceded}
+        (${escapeHTML(match.result)})
+      </strong>
+    </div>
+  `).join("");
+}
+
+function renderTeamResearch(team, stats) {
+  const homeStats = stats.home || {};
+  const awayStats = stats.away || {};
+
+  return `
+    <div class="tracker-card">
+      <h3>${escapeHTML(team.name)}</h3>
+
+      <p>
+        Recent form:
+        <strong>${escapeHTML(stats.form || "Unavailable")}</strong>
+      </p>
+
+      <p>
+        Last five:
+        ${escapeHTML(stats.lastFiveForm || "Unavailable")}
+      </p>
+
+      <p>
+        Record:
+        ${stats.wins} wins ·
+        ${stats.draws} draws ·
+        ${stats.losses} losses
+      </p>
+
+      <p>
+        Points:
+        ${stats.points ?? "Unavailable"}
+      </p>
+
+      <p>
+        Average goals scored:
+        ${stats.averageScored === null
+          ? "Unavailable"
+          : stats.averageScored.toFixed(2)}
+      </p>
+
+      <p>
+        Average goals conceded:
+        ${stats.averageConceded === null
+          ? "Unavailable"
+          : stats.averageConceded.toFixed(2)}
+      </p>
+
+      <h4>Home performance</h4>
+
+      <p>
+        Matches: ${homeStats.matches ?? 0}
+        · Scored:
+        ${homeStats.scored === null
+          ? "Unavailable"
+          : Number(homeStats.scored).toFixed(2)}
+        · Conceded:
+        ${homeStats.conceded === null
+          ? "Unavailable"
+          : Number(homeStats.conceded).toFixed(2)}
+      </p>
+
+      <h4>Away performance</h4>
+
+      <p>
+        Matches: ${awayStats.matches ?? 0}
+        · Scored:
+        ${awayStats.scored === null
+          ? "Unavailable"
+          : Number(awayStats.scored).toFixed(2)}
+        · Conceded:
+        ${awayStats.conceded === null
+          ? "Unavailable"
+          : Number(awayStats.conceded).toFixed(2)}
+      </p>
+
+      <h4>Recent matches</h4>
+
+      ${renderRecentMatches(stats.recentMatches)}
+    </div>
+  `;
+}
+
+function renderHeadToHead(matches) {
+  if (!matches || !matches.length) {
+    return `<p class="muted">No head-to-head records available.</p>`;
+  }
+
+  return matches.map(match => `
+    <div class="result-line">
+      <span>
+        ${escapeHTML(
+          new Date(match.date).toLocaleDateString()
+        )}
+        · ${escapeHTML(match.home)}
+        vs ${escapeHTML(match.away)}
+      </span>
+
+      <strong>
+        ${match.homeGoals}-${match.awayGoals}
+      </strong>
+    </div>
+  `).join("");
+}
+
+function renderInjuries(injuries) {
+  if (!injuries || !injuries.length) {
+    return `<p class="muted">No injury records returned. This does not confirm that every player is available.</p>`;
+  }
+
+  return injuries.map(item => `
+    <div class="result-line">
+      <span>
+        <strong>${escapeHTML(item.player)}</strong>
+        <br>
+        ${escapeHTML(item.team)}
+      </span>
+
+      <span>
+        ${escapeHTML(item.type)}
+        · ${escapeHTML(item.reason)}
+      </span>
+    </div>
+  `).join("");
+}
+
+async function researchFixture(fixture) {
+  switchTab("analysis");
+
+  const panel = ensureResearchPanel();
+
+  panel.innerHTML = `
+    <div class="notice">
+      <strong>Researching ${escapeHTML(fixture.home)} vs ${escapeHTML(fixture.away)}</strong>
+      <p>Retrieving recent matches, venue performance, head-to-head records and available injury information...</p>
+    </div>
+  `;
+
+  $("predictionResult").innerHTML = "";
+  activeResearch = null;
+  latestPrediction = null;
+
+  try {
+    const response = await fetch(
+      `/api/fixture/${encodeURIComponent(fixture.id)}/research`
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        data.error || "Match research could not be completed."
+      );
+    }
+
+    activeResearch = data;
+
+    const research = data.research;
+    const availability = research.dataAvailability;
+
+    $("homeTeam").value = data.fixture.home.name;
+    $("awayTeam").value = data.fixture.away.name;
+
+    const homeScored =
+      research.home.home.scored ??
+      research.home.averageScored;
+
+    const homeConceded =
+      research.home.home.conceded ??
+      research.home.averageConceded;
+
+    const awayScored =
+      research.away.away.scored ??
+      research.away.averageScored;
+
+    const awayConceded =
+      research.away.away.conceded ??
+      research.away.averageConceded;
+
+    if (homeScored !== null) {
+      $("homeScored").value = homeScored.toFixed(2);
+    }
+
+    if (homeConceded !== null) {
+      $("homeConceded").value = homeConceded.toFixed(2);
+    }
+
+    if (awayScored !== null) {
+      $("awayScored").value = awayScored.toFixed(2);
+    }
+
+    if (awayConceded !== null) {
+      $("awayConceded").value = awayConceded.toFixed(2);
+    }
+
+    panel.innerHTML = `
+      <div class="result-box">
+        <p class="eyebrow">MATCH RESEARCH</p>
+
+        <h2>
+          ${escapeHTML(data.fixture.home.name)}
+          vs
+          ${escapeHTML(data.fixture.away.name)}
+        </h2>
+
+        <p class="muted">
+          ${escapeHTML(data.fixture.league)}
+          · ${escapeHTML(data.fixture.country)}
+          · ${escapeHTML(
+            new Date(data.fixture.date).toLocaleString()
+          )}
+        </p>
+
+        <div class="notice">
+          <strong>Research source: API-Football</strong>
+          <p>Bookmaker odds were not requested or used.</p>
+        </div>
+
+        <h3>Home team research</h3>
+        ${renderTeamResearch(
+          data.fixture.home,
+          research.home
+        )}
+
+        <h3>Away team research</h3>
+        ${renderTeamResearch(
+          data.fixture.away,
+          research.away
+        )}
+
+        <h3>Head-to-head history</h3>
+        ${renderHeadToHead(research.headToHead)}
+
+        <h3>Available injury information</h3>
+        ${renderInjuries(research.injuries)}
+
+        <h3>Data availability</h3>
+
+        <p class="muted">
+          Home recent matches:
+          ${availability.homeLastMatches ? "Retrieved" : "Unavailable"}
+        </p>
+
+        <p class="muted">
+          Away recent matches:
+          ${availability.awayLastMatches ? "Retrieved" : "Unavailable"}
+        </p>
+
+        <p class="muted">
+          Head-to-head:
+          ${availability.headToHead ? "Retrieved" : "Unavailable"}
+        </p>
+
+        <p class="muted">
+          Injury records:
+          ${availability.injuries ? "Retrieved" : "Unavailable"}
+        </p>
+
+        <p class="muted">
+          The model uses available scoring and conceding averages.
+          Missing information is not treated as confirmed evidence.
+        </p>
+
+        <button
+          class="primary-button wide-button"
+          id="runResearchPrediction">
+          Calculate match prediction
+        </button>
+      </div>
+    `;
+
+    $("runResearchPrediction").addEventListener(
+      "click",
+      () => calculatePrediction(true)
+    );
+
+  } catch (error) {
+    panel.innerHTML = `
+      <div class="notice">
+        <strong>Research unavailable</strong>
+        <p>${escapeHTML(error.message)}</p>
+        <p>You can still use the manual analysis fields below.</p>
+      </div>
+    `;
+  }
+}
+
+/* =========================================================
+   PREDICTION ENGINE
+========================================================= */
+
+function calculatePrediction(fromResearch = false) {
   const home = $("homeTeam").value.trim();
   const away = $("awayTeam").value.trim();
 
-  const hs = Number($("homeScored").value);
-  const hc = Number($("homeConceded").value);
-  const as = Number($("awayScored").value);
-  const ac = Number($("awayConceded").value);
-
-  if (!home || !away || home.toLowerCase() === away.toLowerCase()) {
+  if (!home || !away ||
+      home.toLowerCase() === away.toLowerCase()) {
     alert("Enter two different team names.");
     return;
   }
 
-  const values = [hs, hc, as, ac];
+  const homeScored = number($("homeScored").value);
+  const homeConceded = number($("homeConceded").value);
+  const awayScored = number($("awayScored").value);
+  const awayConceded = number($("awayConceded").value);
+
+  const values = [
+    homeScored,
+    homeConceded,
+    awayScored,
+    awayConceded
+  ];
 
   if (values.some(value =>
-    !Number.isFinite(value) || value < 0 || value > 10
+    value === null || value < 0 || value > 10
   )) {
-    alert("Enter valid statistics between 0 and 10.");
+    alert("Enter valid scoring and conceding averages between 0 and 10.");
     return;
   }
 
-  // Illustrative starting model:
-  // Uses supplied scoring and conceding averages.
-  // These are not automatically retrieved league statistics.
-  const homeLambda = Math.max(0.05, (hs + ac) / 2);
-  const awayLambda = Math.max(0.05, (as + hc) / 2);
+  // The home attack is compared with the away defence.
+  // The away attack is compared with the home defence.
+  const homeLambda = Math.max(
+    0.05,
+    (homeScored + awayConceded) / 2
+  );
 
-  const result = calculateProbabilities(homeLambda, awayLambda);
+  const awayLambda = Math.max(
+    0.05,
+    (awayScored + homeConceded) / 2
+  );
 
-  const doubleChanceHome = result.homeWin + result.draw;
-  const doubleChanceAway = result.awayWin + result.draw;
+  let result;
+
+  try {
+    result = calculateModel(homeLambda, awayLambda);
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
+
+  const source = fromResearch && activeResearch
+    ? "API-Football research"
+    : "Manually supplied statistics";
 
   latestPrediction = {
     id: Date.now(),
@@ -137,13 +722,32 @@ function calculatePrediction() {
     homeLambda,
     awayLambda,
     result,
+    source,
     createdAt: new Date().toISOString()
   };
 
   $("predictionResult").innerHTML = `
     <div class="result-box">
-      <h3>${escapeHTML(home)} vs ${escapeHTML(away)}</h3>
-      <p class="muted">Expected goals: ${homeLambda.toFixed(2)} - ${awayLambda.toFixed(2)}</p>
+      <p class="eyebrow">MODEL OUTPUT</p>
+
+      <h2>
+        ${escapeHTML(home)}
+        vs
+        ${escapeHTML(away)}
+      </h2>
+
+      <p class="muted">
+        Data basis: ${escapeHTML(source)}
+      </p>
+
+      <p>
+        Expected goals:
+        <strong>
+          ${homeLambda.toFixed(2)}
+          -
+          ${awayLambda.toFixed(2)}
+        </strong>
+      </p>
 
       <h3>1X2 probabilities</h3>
       ${resultLine("Home win", percentage(result.homeWin))}
@@ -151,30 +755,54 @@ function calculatePrediction() {
       ${resultLine("Away win", percentage(result.awayWin))}
 
       <h3>Double chance</h3>
-      ${resultLine("1X", percentage(doubleChanceHome))}
-      ${resultLine("X2", percentage(doubleChanceAway))}
-      ${resultLine("12", percentage(result.homeWin + result.awayWin))}
+      ${resultLine("1X", percentage(result.doubleChance1X))}
+      ${resultLine("X2", percentage(result.doubleChanceX2))}
+      ${resultLine("12", percentage(result.doubleChance12))}
 
-      <h3>Goals markets</h3>
+      <h3>Over and under goals</h3>
+      ${resultLine("Over 1.5", percentage(result.over15))}
+      ${resultLine("Under 1.5", percentage(result.under15))}
       ${resultLine("Over 2.5", percentage(result.over25))}
       ${resultLine("Under 2.5", percentage(result.under25))}
-      ${resultLine("BTTS Yes", percentage(result.btts))}
-      ${resultLine("BTTS No", percentage(1 - result.btts))}
+      ${resultLine("Over 3.5", percentage(result.over35))}
+      ${resultLine("Under 3.5", percentage(result.under35))}
+
+      <h3>Both teams to score</h3>
+      ${resultLine("BTTS Yes", percentage(result.bttsYes))}
+      ${resultLine("BTTS No", percentage(result.bttsNo))}
 
       <h3>Most likely scorelines</h3>
+
       ${result.scores.map(item =>
-        resultLine(item.score, percentage(item.probability))
+        resultLine(
+          item.score,
+          percentage(item.probability)
+        )
       ).join("")}
 
-      <p class="muted">Model output is an estimate, not a guarantee. Inputs are manually supplied and have not been independently verified.</p>
+      <p class="muted">
+        Model: Poisson with a provisional Dixon-Coles
+        low-score adjustment. The adjustment has not yet
+        been calibrated against historical FOTP results.
+      </p>
 
-      <button class="primary-button wide-button" id="savePrediction">
+      <p class="muted">
+        Probabilities are model estimates, not guarantees.
+        BTTS should be treated cautiously.
+      </p>
+
+      <button
+        class="primary-button wide-button"
+        id="savePrediction">
         Save prediction
       </button>
     </div>
   `;
 
-  $("savePrediction").addEventListener("click", savePrediction);
+  $("savePrediction").addEventListener(
+    "click",
+    savePrediction
+  );
 }
 
 function resultLine(label, value) {
@@ -186,15 +814,14 @@ function resultLine(label, value) {
   `;
 }
 
-function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, char => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;"
-  })[char]);
-}
+$("calculate").addEventListener(
+  "click",
+  () => calculatePrediction(false)
+);
+
+/* =========================================================
+   PREDICTION TRACKER
+========================================================= */
 
 function savePrediction() {
   if (!latestPrediction) return;
@@ -208,15 +835,34 @@ function savePrediction() {
   });
 
   saveHistory(history);
+
   latestPrediction = null;
 
   renderTracker();
-  alert("Prediction saved successfully.");
+  alert("Prediction saved.");
+}
+
+function predictedOutcome(result) {
+  if (
+    result.homeWin >= result.draw &&
+    result.homeWin >= result.awayWin
+  ) return "home";
+
+  if (result.draw >= result.awayWin) {
+    return "draw";
+  }
+
+  return "away";
+}
+
+function actualOutcome(home, away) {
+  if (home > away) return "home";
+  if (home < away) return "away";
+  return "draw";
 }
 
 function renderTracker() {
   const history = getHistory();
-  const container = $("trackerList");
 
   $("trackedCount").textContent = history.length;
 
@@ -225,60 +871,108 @@ function renderTracker() {
     Number.isInteger(item.actualAway)
   );
 
-  const correct = settled.filter(item => {
-    const predicted = item.result;
-    const actual =
-      item.actualHome > item.actualAway ? "home" :
-      item.actualHome < item.actualAway ? "away" : "draw";
-
-    const prediction = predicted.homeWin >= predicted.draw &&
-      predicted.homeWin >= predicted.awayWin ? "home" :
-      predicted.draw >= predicted.awayWin ? "draw" : "away";
-
-    return actual === prediction;
-  }).length;
+  const correct = settled.filter(item =>
+    predictedOutcome(item.result) ===
+    actualOutcome(item.actualHome, item.actualAway)
+  ).length;
 
   $("accuracy").textContent = settled.length
     ? percentage(correct / settled.length)
     : "—";
 
   if (!history.length) {
-    container.innerHTML = '<p class="muted">No predictions saved yet.</p>';
+    $("trackerList").innerHTML =
+      `<p class="muted">No predictions saved yet.</p>`;
     return;
   }
 
-  container.innerHTML = history.map(item => {
-    const settled = Number.isInteger(item.actualHome) &&
+  $("trackerList").innerHTML = history.map(item => {
+    const isSettled =
+      Number.isInteger(item.actualHome) &&
       Number.isInteger(item.actualAway);
 
     return `
       <article class="tracker-card">
-        <strong>${escapeHTML(item.home)} vs ${escapeHTML(item.away)}</strong>
-        <p>Created: ${escapeHTML(new Date(item.createdAt).toLocaleString())}</p>
-        <p>Expected goals: ${item.homeLambda.toFixed(2)} - ${item.awayLambda.toFixed(2)}</p>
-        <p>Most likely outcome: ${getPredictedOutcome(item.result)}</p>
+        <strong>
+          ${escapeHTML(item.home)}
+          vs
+          ${escapeHTML(item.away)}
+        </strong>
+
+        <p>
+          Created:
+          ${escapeHTML(
+            new Date(item.createdAt).toLocaleString()
+          )}
+        </p>
+
+        <p>
+          Data source:
+          ${escapeHTML(item.source || "Unknown")}
+        </p>
+
+        <p>
+          Predicted outcome:
+          ${escapeHTML(
+            predictedOutcome(item.result).toUpperCase()
+          )}
+        </p>
+
+        <p>
+          Expected goals:
+          ${Number(item.homeLambda).toFixed(2)}
+          -
+          ${Number(item.awayLambda).toFixed(2)}
+        </p>
 
         ${
-          settled
-          ? `<p>Final score: ${item.actualHome} - ${item.actualAway}</p>`
-          : `
-            <div class="form-grid">
-              <div>
-                <label>Actual home goals</label>
-                <input type="number" min="0" step="1" id="actualHome${item.id}">
+          isSettled
+            ? `
+              <p>
+                Final score:
+                ${item.actualHome}-${item.actualAway}
+              </p>
+
+              <p>
+                Outcome:
+                ${predictedOutcome(item.result) ===
+                  actualOutcome(item.actualHome, item.actualAway)
+                  ? "Correct"
+                  : "Incorrect"}
+              </p>
+            `
+            : `
+              <div class="form-grid">
+                <div>
+                  <label>Actual home goals</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    id="actualHome${item.id}">
+                </div>
+
+                <div>
+                  <label>Actual away goals</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    id="actualAway${item.id}">
+                </div>
               </div>
-              <div>
-                <label>Actual away goals</label>
-                <input type="number" min="0" step="1" id="actualAway${item.id}">
-              </div>
-            </div>
-            <button class="primary-button wide-button" onclick="settlePrediction(${item.id})">
-              Record final score
-            </button>
-          `
+
+              <button
+                class="primary-button wide-button"
+                data-settle="${item.id}">
+                Record final score
+              </button>
+            `
         }
 
-        <button class="secondary-button wide-button" onclick="deletePrediction(${item.id})">
+        <button
+          class="secondary-button wide-button"
+          data-delete="${item.id}">
           Delete prediction
         </button>
       </article>
@@ -286,22 +980,26 @@ function renderTracker() {
   }).join("");
 }
 
-function getPredictedOutcome(result) {
-  if (result.homeWin >= result.draw && result.homeWin >= result.awayWin) {
-    return "Home win";
+$("trackerList").addEventListener("click", event => {
+  const settleButton = event.target.closest("[data-settle]");
+  const deleteButton = event.target.closest("[data-delete]");
+
+  if (settleButton) {
+    settlePrediction(Number(settleButton.dataset.settle));
   }
 
-  if (result.draw >= result.awayWin) return "Draw";
-
-  return "Away win";
-}
+  if (deleteButton) {
+    deletePrediction(Number(deleteButton.dataset.delete));
+  }
+});
 
 function settlePrediction(id) {
-  const homeInput = $("actualHome" + id);
-  const awayInput = $("actualAway" + id);
+  const homeInput = $(`actualHome${id}`);
+  const awayInput = $(`actualAway${id}`);
 
   if (!homeInput || !awayInput ||
-      homeInput.value === "" || awayInput.value === "") {
+      homeInput.value === "" ||
+      awayInput.value === "") {
     alert("Enter both final scores.");
     return;
   }
@@ -309,7 +1007,8 @@ function settlePrediction(id) {
   const home = Number(homeInput.value);
   const away = Number(awayInput.value);
 
-  if (!Number.isInteger(home) || !Number.isInteger(away) ||
+  if (!Number.isInteger(home) ||
+      !Number.isInteger(away) ||
       home < 0 || away < 0) {
     alert("Enter valid whole-number scores.");
     return;
@@ -330,81 +1029,20 @@ function settlePrediction(id) {
 function deletePrediction(id) {
   if (!confirm("Delete this prediction?")) return;
 
-  saveHistory(getHistory().filter(item => item.id !== id));
+  saveHistory(
+    getHistory().filter(item => item.id !== id)
+  );
+
   renderTracker();
 }
 
-async function loadFixtures() {
-  const date = $("fixtureDate").value;
-
-  if (!date) {
-    $("fixtureMessage").textContent = "Choose a date first.";
-    return;
-  }
-
-  $("fixtureMessage").textContent = "Loading fixtures...";
-  $("fixtureList").innerHTML = "";
-
-  try {
-    const response = await fetch(
-      `/api/fixtures?date=${encodeURIComponent(date)}`
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.error || "Unable to load fixtures.");
-    }
-
-    const fixtures = data.fixtures || [];
-
-    $("fixtureCount").textContent = fixtures.length;
-    $("fixtureMessage").textContent =
-      fixtures.length ? `${fixtures.length} fixtures found.` : "No fixtures returned for this date.";
-
-    $("fixtureList").innerHTML = fixtures.map(match => `
-      <article class="fixture-card">
-        <p>${escapeHTML(match.league)} · ${escapeHTML(match.country)}</p>
-        <strong>${escapeHTML(match.home)} vs ${escapeHTML(match.away)}</strong>
-        <p>${escapeHTML(new Date(match.date).toLocaleString())}</p>
-        <p>Status: ${escapeHTML(match.status)}</p>
-        <button class="secondary-button" onclick="useFixture('${escapeHTML(match.home)}','${escapeHTML(match.away)}')">
-          Analyse match
-        </button>
-      </article>
-    `).join("");
-
-  } catch (error) {
-    $("fixtureMessage").textContent = error.message;
-  }
-}
-
-function useFixture(home, away) {
-  $("homeTeam").value = home;
-  $("awayTeam").value = away;
-  switchTab("analysis");
-}
-
-async function checkStatus() {
-  try {
-    const response = await fetch("/api/status");
-    const data = await response.json();
-
-    $("systemStatus").textContent = data.status === "online"
-      ? "FOTP backend is online."
-      : "Backend status unavailable.";
-
-    $("providerStatus").textContent = data.providerConfigured
-      ? "Football data provider key detected."
-      : "Football data provider key has not been configured.";
-  } catch {
-    $("systemStatus").textContent = "Unable to contact FOTP backend.";
-    $("providerStatus").textContent = "Backend connection unavailable.";
-  }
-}
+/* =========================================================
+   EXPORT
+========================================================= */
 
 function exportHistory() {
   const history = getHistory();
+
   const blob = new Blob(
     [JSON.stringify(history, null, 2)],
     { type: "application/json" }
@@ -420,22 +1058,54 @@ function exportHistory() {
   URL.revokeObjectURL(url);
 }
 
-$("calculate").addEventListener("click", calculatePrediction);
-$("loadFixtures").addEventListener("click", loadFixtures);
-$("todayButton").addEventListener("click", () => {
-  $("fixtureDate").value = new Date().toISOString().slice(0, 10);
-  switchTab("fixtures");
-  loadFixtures();
-});
-$("exportData").addEventListener("click", exportHistory);
+$("exportData").addEventListener(
+  "click",
+  exportHistory
+);
 
-$("fixtureDate").value = new Date().toISOString().slice(0, 10);
+/* =========================================================
+   BACKEND STATUS
+========================================================= */
+
+async function checkStatus() {
+  try {
+    const response = await fetch("/api/status");
+    const data = await response.json();
+
+    $("systemStatus").textContent =
+      data.status === "online"
+        ? "FOTP backend is online."
+        : "Backend status unavailable.";
+
+    $("providerStatus").textContent =
+      data.providerConfigured
+        ? "API-Football key detected. Fixture and research requests are enabled."
+        : "API-Football key is not configured. Add API_FOOTBALL_KEY to Render environment variables.";
+
+  } catch {
+    $("systemStatus").textContent =
+      "Unable to contact FOTP backend.";
+
+    $("providerStatus").textContent =
+      "Backend connection unavailable.";
+  }
+}
+
+/* =========================================================
+   START APPLICATION
+========================================================= */
+
+$("fixtureDate").value = localDate();
 
 renderTracker();
 checkStatus();
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker
+      .register("/sw.js")
+      .catch(error => {
+        console.warn("Service worker:", error.message);
+      });
   });
 }
